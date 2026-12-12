@@ -124,7 +124,7 @@
     "system-tray"
   ],
   "author": "Tiago Venceslau",
-  "license": "MIT",
+  "license": "AGPL-3.0",
   "bugs": {
     "url": "https://github.com/decaf-ts/web-scenario-scheduler/issues"
   },
