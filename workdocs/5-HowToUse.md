@@ -86,9 +86,10 @@ The package exports `@decaf-ts/scheduler/scenarios/luz` (with `scenarios/myluz`
 as an alias), and retains `decaf-scheduler myluz` as a shortcut. The loader APIs
 are exported from `@decaf-ts/scheduler/cli`.
 
-This change requires the companion `@decaf-ts/for-testing@1.3.8` update in
-`../testing`. Release that package before publishing/installing this scheduler
-from the registry. Local verification uses the companion package's built output.
+This package pins `@decaf-ts/for-testing` **1.4.0** (the release that provides
+`StoryboardRunner.runScenario` and the `StoryboardFlow` surface under
+`@decaf-ts/for-testing/ui`). Keep that dependency aligned when updating the
+companion package; local verification uses the companion package's built output.
 
 #### MyLuz appointment watcher
 
@@ -97,8 +98,9 @@ in the JSON config to adjust the duration; `0` requests no expiry. The native
 service still controls presentation. A live Plasma test confirmed a 60.1-second
 notification lifetime with the 60-second setting.
 
-The companion `for-os` notification fixes must be released and pinned before
-shipping this behavior on all platforms; published 0.2.9 predates those fixes.
+Notifications rely on `@decaf-ts/for-os` (declared as `^1.0.0`), which carries
+the current native notification/tray fixes. Re-run `npm run os:install` after
+changing the installed `for-os` version so the native addon matches the JS layer.
 
 The live portal uses two query steps. The watcher fills hospital, specialty,
 consultation, doctor and insurer, then clicks **Continuar**. The portal initially
@@ -188,3 +190,26 @@ timeout defaults to 90 seconds; override `SCHEDULER_TRAY_TEST_TIMEOUT_MS` to cha
 Notification buttons are Linux-only; macOS and Windows use the tray menu.
 Private `myluz.config.json` and `.env.secret` files are ignored by Git and excluded
 from the published package. Credentials remain in the environment or dotenv file.
+
+#### FAQ and known issues
+
+- **`npm run myluz:start` cannot find the CLI.** Run `npm run build:prod` first; the start
+  scripts execute `lib/cjs/bin/cli.cjs`, not TypeScript sources.
+- **No browser window appears.** The default `browserVisibility` is `when-needed`, so the
+  browser starts minimized and only comes forward for CAPTCHA/MFA/manual sign-in or tray
+  **Open MyLuz**. Use `--browser-visibility always` to keep it visible.
+- **Credentials not picked up.** Provide `MYLUZ_USERNAME` / `MYLUZ_PASSWORD` in the env file
+  passed with `--env-file` (default `.env.secret`) or directly in the shell; shell variables
+  override the file. Credentials are never read from `myluz.config.json`.
+- **Search does not start or selectors stop.** Each configured dropdown value must match a
+  single available option exactly; configure hospital, specialty, consultation, doctor,
+  insurance, date/time interval and selectors for the live portal. Exam and final
+  booking/confirmation selectors still need verification against those portal screens.
+- **Minimum interval.** The watcher enforces a five-minute minimum between searches and stops
+  on 403/429 or a blocked-page selector; it does not bypass CAPTCHA/MFA.
+- **`decaf scheduler` vs `decaf-scheduler`.** The standalone binary is `decaf-scheduler`
+  (`lib/cjs/bin/cli.cjs`); `decaf scheduler` is the CLI module loaded by the Decaf CLI. Both
+  expose `run <scenario>` (default), `myluz`, and the scenario shortcuts in `src/cli/cli-module.ts`.
+- **Native tray/notifications missing on Linux.** A graphical desktop is required; run
+  `npm run os:install` to build/repair the native addon. Desktop verification is opt-in via
+  `npm run tray:integration -- --smoke`.
