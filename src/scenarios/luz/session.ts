@@ -1,16 +1,8 @@
-import {
-  firstAvailablePortalDate,
-  isDateInWindow,
-  selectedPortalDate,
-} from "./calendar";
-import {
-  BrowserVisibilityController,
-  type BrowserVisibility,
-} from "./browser-visibility";
+import { firstAvailablePortalDate } from "./calendar";
+import { BrowserVisibilityController } from "./browser-visibility";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, stat } from "node:fs/promises";
 import {
   type StoryboardAction,
   type StoryboardPage,
@@ -20,7 +12,6 @@ import { loadAppointmentConfig } from "./config";
 import {
   isBeforeDate,
   parseIsoDate,
-  parsePortalCalendarDate,
 } from "./date-window";
 import { readAppointmentEnvFile } from "./env-file";
 import {
@@ -31,227 +22,35 @@ import {
 import { waitForSettledPageState } from "./page-settle";
 import {
   classifyMyLuzPage,
-  isLuzMfaRoute,
   hasHumanVerificationPrompt,
   type MyLuzPageState,
 } from "./page-state";
 import { createAppointmentTray, type AppointmentTrayAction } from "./tray";
+import {
+  confirmationVisible,
+  isConfiguredSelector,
+  selectedCalendarDate,
+  visible,
+  visibleControlMetadata,
+  recordLoginAttempt,
+  type BrowserPage,
+} from "./session-actions";
+import type { LuzSession, MyLuzRunOptions } from "./session-types";
+import { createLuzSessionState } from "./session-state";
+import { createLuzSessionTimers } from "./session-timers";
+import { createLuzSessionController } from "./session-controller";
 
-type BrowserPage = {
-  goto(
-    url: string,
-    options?: {
-      waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
-    }
-  ): Promise<unknown>;
-  url(): string;
-  bringToFront(): Promise<void>;
-  locator(selector: string): any;
-  waitForLoadState?(
-    state: "domcontentloaded" | "networkidle",
-    options?: { timeout?: number }
-  ): Promise<unknown>;
-  on?(event: string, listener: (event: any) => void): void;
-};
+export type { LuzSession, MyLuzRunOptions } from "./session-types";
 
-async function visible(page: BrowserPage, selector: string): Promise<boolean> {
-  try {
-    const locator = page.locator(selector);
-    return (await locator.count()) > 0 && (await locator.first().isVisible());
-  } catch {
-    return false;
-  }
-}
-
-function isConfiguredSelector(selector: string): boolean {
-  return Boolean(selector.trim()) && !selector.startsWith("REPLACE_WITH_");
-}
-
-async function confirmationVisible(
-  page: BrowserPage,
-  selector: string
-): Promise<boolean> {
-  if (isLuzMfaRoute(page.url())) return true;
-  if (isConfiguredSelector(selector) && (await visible(page, selector)))
-    return true;
-  const genericCodeFields = [
-    'input[autocomplete="one-time-code"]',
-    'input[id*="otp" i]',
-    'input[name*="otp" i]',
-    'input[id*="code" i]',
-    'input[name*="code" i]',
-    'input[placeholder*="código" i]',
-    'input[placeholder*="code" i]',
-  ].join(",");
-  if (await visible(page, genericCodeFields)) return true;
-  const bodyText = await page
-    .locator("body")
-    .innerText()
-    .catch(() => "");
-  return /(?:c[oó]digo|code).{0,60}(?:sms|confirma|verifica|seguran)|(?:sms|confirma|verifica|seguran).{0,60}(?:c[oó]digo|code)/i.test(
-    bodyText
-  );
-}
-
-async function selectedCalendarDate(
-  page: BrowserPage,
-  selector: string
-): Promise<string | undefined> {
-  if (await page.locator(".pika-table").count())
-    return selectedPortalDate(page);
-  const bodyText = await page
-    .locator("body")
-    .innerText()
-    .catch(() => "");
-  if (isConfiguredSelector(selector) && (await visible(page, selector))) {
-    const label = await page
-      .locator(selector)
-      .first()
-      .innerText()
-      .catch(() => "");
-    const parsed = parsePortalCalendarDate(label, bodyText);
-    if (parsed) return parsed;
-  }
-  const selectedLabels = await page
-    .locator(
-      '[aria-current="date"],[aria-selected="true"],[aria-pressed="true"],[data-selected="true"],.ui-datepicker-current-day,.selected-date'
-    )
-    .evaluateAll(
-      (
-        elements: Array<{ innerText?: string; textContent?: string | null }>
-      ) => [
-        ...new Set(
-          elements
-            .map((element) =>
-              (element.innerText ?? element.textContent ?? "").trim()
-            )
-            .filter((label) => /^\d{1,2}$/.test(label))
-        ),
-      ]
-    )
-    .catch(() => [] as string[]);
-  if (selectedLabels.length !== 1) return undefined;
-  return parsePortalCalendarDate(selectedLabels[0], bodyText);
-}
-
-export interface LuzSession {
-  page: StoryboardPage;
-  running(): boolean;
-  authenticated(): Promise<boolean>;
-  login(): Promise<void>;
-  signInTick(): Promise<void>;
-  prepareSearch(): Promise<void>;
-  beginCycle(): void;
-  search(): Promise<boolean>;
-  pollApproval(): Promise<void>;
-  accepted(): boolean;
-  hasCandidate(): boolean;
-  searchRequested(): boolean;
-  discardCandidate(): void;
-  book(): Promise<void>;
-  recursive(): boolean;
-  confirmed(): Promise<boolean>;
-  confirmationPending(): boolean;
-  tightenCutoff(): void;
-  returnToSearch(): Promise<void>;
-  beginWait(): void;
-  pollWait(): void;
-  waiting(): boolean;
-  keepAliveDue(): boolean;
-  visitKeepAlive(): Promise<void>;
-  waitTick(): Promise<void>;
-  recover(error: unknown): Promise<"retry" | "sign-in" | "paused">;
-  pollPause(): Promise<void>;
-  reportFatal(error: unknown): void;
-  close(): Promise<void>;
-}
-
-export type MyLuzRunOptions = {
-  before?: string;
-  recursive?: boolean;
-  browserVisibility?: BrowserVisibility;
-  kind?: "appointment" | "exam";
-};
-
-/** Logs visible control labels and selectors without reading their entered values. */
-async function visibleControlMetadata(
-  page: BrowserPage
-): Promise<Array<Record<string, string | undefined>>> {
-  return page
-    .locator("input,select,textarea,button,a,[role=button]")
-    .evaluateAll(
-      (
-        elements: Array<{
-          tagName: string;
-          id: string;
-          getAttribute(name: string): string | null;
-          innerText?: string;
-          labels?: Array<{ innerText: string }>;
-          getBoundingClientRect(): { width: number; height: number };
-        }>
-      ) =>
-        elements
-          .filter((element) => {
-            const bounds = element.getBoundingClientRect();
-            return bounds.width > 0 && bounds.height > 0;
-          })
-          .map((element) => ({
-            tag: element.tagName.toLowerCase(),
-            type: element.getAttribute("type") ?? undefined,
-            id: element.id || undefined,
-            name: element.getAttribute("name") ?? undefined,
-            placeholder: element.getAttribute("placeholder") ?? undefined,
-            ariaLabel: element.getAttribute("aria-label") ?? undefined,
-            label:
-              Array.from(element.labels ?? [])
-                .map((label) => label.innerText.trim())
-                .filter(Boolean)
-                .join(" ") || undefined,
-            text: !["INPUT", "SELECT", "TEXTAREA"].includes(element.tagName)
-              ? (element.innerText ?? "")
-                  .replace(/\s+/g, " ")
-                  .trim()
-                  .slice(0, 80)
-              : undefined,
-          }))
-          .filter(
-            (element) =>
-              element.tag !== "a" ||
-              /agenda|consulta|marcar|hor[aá]rio|appointment|book/i.test(
-                element.text ?? ""
-              )
-          )
-    );
-}
-
-async function recordLoginAttempt(profileDir: string): Promise<void> {
-  const file = join(profileDir, "login-attempts.json");
-  const cutoff = Date.now() - 15 * 60_000;
-  let attempts: number[] = [];
-  try {
-    const parsed = JSON.parse(await readFile(file, "utf8")) as unknown;
-    if (Array.isArray(parsed))
-      attempts = parsed.filter(
-        (value): value is number => typeof value === "number" && value > cutoff
-      );
-  } catch {
-    // A missing or unreadable history starts conservatively with no known attempts.
-  }
-  if (attempts.length >= 3) {
-    const retryAt = new Date(
-      Math.min(...attempts) + 15 * 60_000
-    ).toLocaleTimeString();
-    throw new Error(
-      `Stopped before another MyLuz login submission: this profile has used 3 login attempts in 15 minutes. Try again after ${retryAt}.`
-    );
-  }
-  attempts.push(Date.now());
-  await writeFile(file, JSON.stringify(attempts), {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-}
-
+/**
+ * Opens a Luz portal browser session and wires the appointment watcher,
+ * tray controls, visibility handling and session controller.
+ * @param configFile appointment config JSON path
+ * @param envFile dotenv file providing the portal credentials
+ * @param options command-line run overrides
+ * @param signal optional abort signal
+ * @returns the live appointment session
+ */
 export async function createLuzSession(
   configFile: string,
   envFile: string,
@@ -261,7 +60,7 @@ export async function createLuzSession(
   const sleep = (ms: number) => delay(ms, undefined, { signal });
   let config = await loadAppointmentConfig(configFile);
   const bookingKind = options.kind ?? config.bookingKind;
-  let beforeDate = options.before;
+  const beforeDate = options.before;
   if (beforeDate && !parseIsoDate(beforeDate))
     throw new Error("--before must be a valid YYYY-MM-DD date.");
   if (
@@ -303,23 +102,21 @@ export async function createLuzSession(
     );
 
   let page: BrowserPage | undefined;
-  const filterRequests = new Set<unknown>();
-  let filterActivityAt = Date.now();
   let setBrowserWindowState:
     ((state: "normal" | "minimized") => Promise<void>) | undefined;
   let readBrowserWindowState: (() => Promise<string>) | undefined;
-  let acceptRequested: boolean;
-  let searchRequested: boolean;
-  let quitRequested = false;
-  let candidateIndex: number | undefined;
-  let candidateDate: string | undefined;
+  const machine = createLuzSessionState({
+    beforeDate,
+    filterRequests: new Set<unknown>(),
+    filterActivityAt: Date.now(),
+  });
   const actions: AppointmentTrayAction[] = [];
   const tray = await createAppointmentTray(
     (action) => {
       actions.push(action);
-      if (action === "accept") acceptRequested = true;
-      if (action === "search") searchRequested = true;
-      if (action === "quit") quitRequested = true;
+      if (action === "accept") machine.acceptRequested = true;
+      if (action === "search") machine.searchRequested = true;
+      if (action === "quit") machine.quitRequested = true;
       if (action === "open") void visibility.open();
     },
     { notificationTimeoutMs: config.notificationTimeoutMs }
@@ -339,7 +136,6 @@ export async function createLuzSession(
   };
   process.on("SIGTERM", preserveBrowserOnTermination);
   let context: any;
-  let siteBlocked = false;
 
   let selectors = config.selectors;
   const searchRouteSelector = () =>
@@ -414,8 +210,8 @@ export async function createLuzSession(
       (await visible(page!, selectors.hospital)) ||
       (await visible(page!, selectors.doctor)) ||
       (await visible(page!, selectors.exam)));
-  let signInWaitingSince = Date.now();
-  let signInNotified = false;
+  machine.signInWaitingSince = Date.now();
+  machine.signInNotified = false;
   const signInTick = async (): Promise<void> => {
     await verifyNotBlocked();
     takeActions();
@@ -425,21 +221,21 @@ export async function createLuzSession(
       tray.setStatus(
         "Human verification required — complete it in the browser"
       );
-      if (!signInNotified)
+      if (!machine.signInNotified)
         tray.notify(
           "MyLuz verification required",
           "Complete the visible challenge manually in Chrome. The browser will stay open."
         );
-      signInNotified = true;
-    } else if (!signInNotified && state === "confirmation") {
-      signInNotified = true;
+      machine.signInNotified = true;
+    } else if (!machine.signInNotified && state === "confirmation") {
+      machine.signInNotified = true;
       tray.notify(
         "MyLuz confirmation needed",
         "Enter the confirmation code and continue in the visible browser."
       );
     }
-    if (!signInNotified && Date.now() - signInWaitingSince > 10_000) {
-      signInNotified = true;
+    if (!machine.signInNotified && Date.now() - machine.signInWaitingSince > 10_000) {
+      machine.signInNotified = true;
       tray.notify(
         "MyLuz sign-in",
         "Finish sign-in in the visible browser. The browser will stay open while waiting."
@@ -457,11 +253,11 @@ export async function createLuzSession(
     );
   };
   const verifyNotBlocked = async () => {
-    if (siteBlocked || (await visible(page!, selectors.blocked)))
+    if (machine.siteBlocked || (await visible(page!, selectors.blocked)))
       stopForSiteBlock();
   };
   const handleLogout = async (): Promise<void> => {
-    candidateIndex = undefined;
+    machine.candidateIndex = undefined;
     tray.setOpenText("Open MyLuz");
     tray.setAcceptEnabled(false);
     tray.setStatus("Logged out — sign in again in the browser");
@@ -470,8 +266,8 @@ export async function createLuzSession(
       "The session ended. Sign in again in the visible browser, then choose Search now in the tray menu."
     );
     await visibility.requireAttention("login");
-    signInWaitingSince = Date.now();
-    signInNotified = false;
+    machine.signInWaitingSince = Date.now();
+    machine.signInNotified = false;
     throw new Error("MyLuz session requires sign-in.");
   };
   const verifySession = async () => {
@@ -592,7 +388,7 @@ export async function createLuzSession(
       (await context.newPage())) as BrowserPage;
     page = browserPage;
     browserPage.on?.("close", () => {
-      quitRequested = true;
+      machine.quitRequested = true;
     });
     if ((options.browserVisibility ?? config.browserVisibility) !== "always")
       await (browserPage as unknown as StoryboardPage).evaluate(
@@ -622,18 +418,18 @@ export async function createLuzSession(
         ["document", "xhr", "fetch"].includes(request.resourceType()) &&
         new URL(request.url()).origin === portalOrigin
       ) {
-        filterRequests.add(request);
-        filterActivityAt = Date.now();
+        machine.filterRequests.add(request);
+        machine.filterActivityAt = Date.now();
       }
     });
     const finishFilterRequest = (request: unknown) => {
-      if (filterRequests.delete(request)) filterActivityAt = Date.now();
+      if (machine.filterRequests.delete(request)) machine.filterActivityAt = Date.now();
     };
     browserPage.on?.("requestfinished", finishFilterRequest);
     browserPage.on?.("requestfailed", finishFilterRequest);
     browserPage.on?.("response", (response) => {
       if (response.status() === 403 || response.status() === 429)
-        siteBlocked = true;
+        machine.siteBlocked = true;
     });
     const currentUrl = (browserPage as any).url?.() ?? "about:blank";
     if (
@@ -665,7 +461,7 @@ export async function createLuzSession(
 
   const login = async (): Promise<void> => {
     signal?.throwIfAborted();
-    if (quitRequested) return;
+    if (machine.quitRequested) return;
     const pageState = await identifyPage();
     if (
       pageState === "login" ||
@@ -785,7 +581,7 @@ export async function createLuzSession(
         "Signed in — update selectors in config; browser session stays open"
       );
       let configMtime = (await stat(configFile)).mtimeMs;
-      while (!quitRequested && unconfigured.length) {
+      while (!machine.quitRequested && unconfigured.length) {
         await verifySession();
         await sleep(1000);
         try {
@@ -805,7 +601,7 @@ export async function createLuzSession(
           // The operator may be midway through saving the JSON config.
         }
       }
-      if (quitRequested) return;
+      if (machine.quitRequested) return;
       if (
         isConfiguredSelector(selectors.search) &&
         !(await visible(page!, selectors.doctor)) &&
@@ -866,8 +662,8 @@ export async function createLuzSession(
       const startedAt = Date.now();
       while (Date.now() - startedAt < 10_000) {
         if (
-          !filterRequests.size &&
-          Date.now() - Math.max(startedAt, filterActivityAt) >= 500
+          !machine.filterRequests.size &&
+          Date.now() - Math.max(startedAt, machine.filterActivityAt) >= 500
         )
           return;
         await sleep(50);
@@ -1139,11 +935,11 @@ export async function createLuzSession(
         const selected = await firstAvailablePortalDate(page!, {
           fromDate: config.search.fromDate,
           toDate: config.search.toDate,
-          before: beforeDate,
+          before: machine.beforeDate,
         });
         if (!selected) {
-          candidateIndex = undefined;
-          candidateDate = undefined;
+          machine.candidateIndex = undefined;
+          machine.candidateDate = undefined;
           tray.setAcceptEnabled(false);
           tray.setStatus(
             "First available date is outside the requested interval — waiting for next check"
@@ -1172,12 +968,12 @@ export async function createLuzSession(
       }
       if (
         date &&
-        ((beforeDate && !isBeforeDate(date, beforeDate)) ||
+        ((machine.beforeDate && !isBeforeDate(date, machine.beforeDate)) ||
           (config.search.fromDate && date < config.search.fromDate) ||
           (config.search.toDate && date > config.search.toDate))
       ) {
-        candidateIndex = undefined;
-        candidateDate = undefined;
+        machine.candidateIndex = undefined;
+        machine.candidateDate = undefined;
         tray.setAcceptEnabled(false);
         tray.setStatus(
           `Calendar date ${date} is outside the configured search window`
@@ -1207,8 +1003,8 @@ export async function createLuzSession(
           )
             continue;
         }
-        candidateIndex = index;
-        candidateDate = date;
+        machine.candidateIndex = index;
+        machine.candidateDate = date;
         const detail = await card
           .locator(selectors.resultDescription)
           .innerText()
@@ -1224,7 +1020,7 @@ export async function createLuzSession(
         );
         return true;
       }
-      candidateIndex = undefined;
+      machine.candidateIndex = undefined;
       tray.setOpenText("Open MyLuz");
       tray.setAcceptEnabled(false);
       tray.setStatus("No appointment found — waiting for next check");
@@ -1285,8 +1081,8 @@ export async function createLuzSession(
     );
     await fillIfConfigured(selectors.fromDate, config.search.fromDate);
     const requestedToDate =
-      beforeDate && (!config.search.toDate || beforeDate < config.search.toDate)
-        ? beforeDate
+      machine.beforeDate && (!config.search.toDate || machine.beforeDate < config.search.toDate)
+        ? machine.beforeDate
         : config.search.toDate;
     await fillIfConfigured(selectors.toDate, requestedToDate);
     await fillIfConfigured(selectors.fromTime, config.search.fromTime);
@@ -1458,7 +1254,7 @@ export async function createLuzSession(
       }
     }
     const deadline = Date.now() + 30_000;
-    while (!quitRequested && Date.now() < deadline) {
+    while (!machine.quitRequested && Date.now() < deadline) {
       await verifySession();
       state = await identifyPage().catch(() => "unknown" as MyLuzPageState);
       if (state === "appointment-form") {
@@ -1475,19 +1271,15 @@ export async function createLuzSession(
       }
       await sleep(500);
     }
-    if (!quitRequested)
+    if (!machine.quitRequested)
       throw new Error(
         `Could not return to the appointment search form from page state "${state}".`
       );
   };
 
-  let transientRetryDelayMs = 10_000;
-  let bookedDate: string | undefined;
-  let confirmationDeadline = 0;
-  let wakeAt = 0;
-  let nextKeepAliveAt = 0;
+  const timers = createLuzSessionTimers();
   const onAbort = () => {
-    quitRequested = true;
+    machine.quitRequested = true;
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const close = async () => {
@@ -1506,204 +1298,32 @@ export async function createLuzSession(
     await close();
     throw error;
   }
-  const session: LuzSession = {
-    page: page as unknown as StoryboardPage,
-    running: () => !quitRequested,
-    authenticated: async () =>
-      (await identifyPage()) !== "human-verification" &&
-      (await isAuthenticated()),
+  const session = createLuzSessionController({
+    machine,
+    timers,
+    config,
+    options,
+    bookingKind,
+    tray,
+    visibility,
+    page: page!,
+    signal,
+    getSelectors: () => selectors,
+    close,
+    sleep,
+    identifyPage,
+    verifySession,
+    stopForSiteBlock,
+    searchOnce,
+    returnToAppointmentFlow,
+    visitKeepAlivePage,
+    runScenarioAction,
+    takeActions,
+    isAuthenticated,
     login,
     signInTick,
     prepareSearch,
-    beginCycle() {
-      takeActions();
-      searchRequested = false;
-      acceptRequested = false;
-    },
-    async search() {
-      if (quitRequested) return false;
-      const found = await searchOnce();
-      transientRetryDelayMs = 10_000;
-      if (found && options.recursive) acceptRequested = true;
-      return found;
-    },
-    async pollApproval() {
-      await verifySession();
-      const received = takeActions();
-      if (received.includes("search")) searchRequested = true;
-      if (received.includes("accept")) acceptRequested = true;
-    },
-    accepted: () => acceptRequested,
-    hasCandidate: () => candidateIndex !== undefined,
-    searchRequested: () => searchRequested,
-    discardCandidate() {
-      tray.setAcceptEnabled(false);
-      tray.setOpenText("Open MyLuz");
-      candidateIndex = undefined;
-    },
-    async book() {
-      await verifySession();
-      signal?.throwIfAborted();
-      if (quitRequested) return;
-      if (candidateIndex === undefined)
-        throw new Error("No appointment candidate is selected.");
-      if (!isConfiguredSelector(selectors.bookButton))
-        throw new Error(
-          "Configure selectors.bookButton for the verified final booking action before approving a booking."
-        );
-      const currentDate = await selectedCalendarDate(
-        page!,
-        selectors.selectedDate
-      );
-      if (
-        !candidateDate ||
-        currentDate !== candidateDate ||
-        !isDateInWindow(candidateDate, {
-          fromDate: config.search.fromDate,
-          toDate: config.search.toDate,
-          before: beforeDate,
-        })
-      ) {
-        throw new Error(
-          "The available date changed or no longer improves the confirmed booking; booking was not submitted."
-        );
-      }
-      if (!isConfiguredSelector(selectors.bookingConfirmation))
-        throw new Error(
-          "Configure selectors.bookingConfirmation so a confirmed booking can set the next date cutoff."
-        );
-      bookedDate = candidateDate;
-      await runScenarioAction(page!, {
-        type: "click",
-        selector: `${selectors.resultCard} >> nth=${candidateIndex} >> ${selectors.bookButton}`,
-      });
-      tray.setAcceptEnabled(false);
-      tray.setOpenText("Open MyLuz");
-      candidateIndex = undefined;
-      confirmationDeadline = Date.now() + 60_000;
-      if (!options.recursive) {
-        tray.setStatus("Booking action submitted — check the browser");
-        tray.notify(
-          `MyLuz ${bookingKind} booking action submitted`,
-          "Verify the booking confirmation in the browser."
-        );
-      }
-    },
-    recursive: () => Boolean(options.recursive),
-    async confirmed() {
-      await verifySession();
-      const state = await identifyPage();
-      if (state === "confirmation" || state === "human-verification")
-        confirmationDeadline = Date.now() + 60_000;
-      return (
-        isConfiguredSelector(selectors.bookingConfirmation) &&
-        (await visible(page!, selectors.bookingConfirmation))
-      );
-    },
-    confirmationPending: () => Date.now() < confirmationDeadline,
-    tightenCutoff() {
-      if (!bookedDate || !isBeforeDate(bookedDate, beforeDate)) {
-        throw new Error(
-          "The confirmed booking has no verified earlier date; recursive cutoff was not advanced."
-        );
-      }
-      beforeDate = bookedDate;
-      tray.setStatus(
-        `Booked ${bookedDate}; searching for an earlier ${bookingKind}`
-      );
-      tray.notify(
-        `MyLuz ${bookingKind} booked`,
-        `The portal confirmed ${bookedDate}. Searching earlier; existing bookings are left unchanged.`
-      );
-    },
-    returnToSearch: returnToAppointmentFlow,
-    beginWait() {
-      wakeAt = Date.now() + config.intervalMs;
-      nextKeepAliveAt = Date.now();
-    },
-    pollWait() {
-      if (takeActions().includes("search")) searchRequested = true;
-    },
-    waiting: () => !searchRequested && Date.now() < wakeAt,
-    keepAliveDue: () =>
-      config.keepAlive.enabled &&
-      config.keepAlive.pages.length > 0 &&
-      Date.now() >= nextKeepAliveAt,
-    async visitKeepAlive() {
-      await visitKeepAlivePage();
-      nextKeepAliveAt = Date.now() + config.keepAlive.intervalMs;
-    },
-    waitTick: () => sleep(500),
-    async recover(failure) {
-      const message =
-        failure instanceof Error ? failure.message : String(failure);
-      const recoveredState = await identifyPage().catch(
-        () => "unknown" as MyLuzPageState
-      );
-      console.error(
-        `MyLuz cycle paused at page state "${recoveredState}": ${message}`
-      );
-      if (siteBlocked || recoveredState === "blocked") stopForSiteBlock();
-      if (
-        failure instanceof OptionsNotReadyError ||
-        /select2-drop-mask.*intercepts pointer events/i.test(message)
-      ) {
-        const retryDelay = transientRetryDelayMs;
-        transientRetryDelayMs = Math.min(300_000, transientRetryDelayMs * 2);
-        tray.setStatus(
-          `A filter is refreshing — retrying in ${Math.round(retryDelay / 1000)}s`
-        );
-        await sleep(retryDelay);
-        await returnToAppointmentFlow();
-        return "retry";
-      }
-      if (/execution context was destroyed|navigation/i.test(message)) {
-        await sleep(1500);
-        const settled = await identifyPage().catch(
-          () => "unknown" as MyLuzPageState
-        );
-        if (["appointment-form", "results", "home"].includes(settled))
-          return "retry";
-      }
-      if (
-        ["login", "confirmation", "human-verification"].includes(recoveredState)
-      ) {
-        candidateIndex = undefined;
-        candidateDate = undefined;
-        tray.setAcceptEnabled(false);
-        tray.setOpenText("Open MyLuz");
-        await visibility.requireAttention(
-          recoveredState === "confirmation" ||
-            recoveredState === "human-verification"
-            ? recoveredState
-            : "login"
-        );
-        return "sign-in";
-      }
-      tray.setStatus(`Paused on ${recoveredState} — use tray Search to retry`);
-      tray.notify(
-        "MyLuz search paused",
-        `Review the browser, then choose Search now to retry. ${message.slice(0, 180)}`
-      );
-      return "paused";
-    },
-    async pollPause() {
-      await verifySession();
-      if (takeActions().includes("search")) searchRequested = true;
-    },
-    reportFatal(error) {
-      console.error(
-        `MyLuz watcher paused after an error: ${error instanceof Error ? error.message : String(error)}`
-      );
-      tray.setStatus("Paused after an error — browser remains open");
-      tray.notify(
-        "MyLuz watcher paused",
-        "Review the CLI output and choose Quit from the tray when ready."
-      );
-      process.exitCode = 1;
-    },
-    close,
-  };
+  });
   return {
     ...session,
     prepareSearch: visibility.background(session.prepareSearch),
